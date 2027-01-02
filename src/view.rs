@@ -1,8 +1,6 @@
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
-use std::ops::Deref;
 
-use crate::util::BorrowHelper;
 use crate::{Evicted, Leaked, Map, WriteGuard};
 
 pub(crate) mod sealed {
@@ -104,8 +102,7 @@ where
         K: Borrow<Q> + Eq + Hash,
         Q: Hash + Eq + ?Sized,
     {
-        self.guard
-            .with_map(|map| map.contains_key(BorrowHelper::new_ref(key)))
+        self.guard.with_map(|map| map.contains_key(key))
     }
 
     /// Returns a reference to the value corresponding to the key.
@@ -128,8 +125,7 @@ where
         K: Borrow<Q> + Eq + Hash,
         Q: Hash + Eq + ?Sized,
     {
-        self.guard
-            .with_map(|map| map.get(BorrowHelper::new_ref(key)).map(Deref::deref))
+        self.guard.with_map(|map| map.get(key))
     }
 
     /// An iterator visiting all key-value pairs in arbitrary order.
@@ -190,7 +186,7 @@ where
     where
         (K, V): 'read,
     {
-        self.guard.with_map(|map| map.keys().map(Deref::deref))
+        self.guard.with_map(|map| map.iter().map(|(key, _)| &**key))
     }
 
     /// An iterator visiting all values in arbitrary order.
@@ -220,7 +216,8 @@ where
     where
         (K, V): 'read,
     {
-        self.guard.with_map(|map| map.values().map(Deref::deref))
+        self.guard
+            .with_map(|map| map.iter().map(|(_, value)| &**value))
     }
 }
 

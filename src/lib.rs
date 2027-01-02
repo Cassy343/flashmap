@@ -17,14 +17,12 @@ pub use util::{Alias, deterministic::*};
 pub use view::View;
 pub use write::*;
 
-use self::core::Core;
+use self::core::{Core, Map};
 use std::{
     collections::hash_map::RandomState,
     fmt::{self, Debug, Formatter},
     hash::{BuildHasher, Hash},
 };
-
-pub(crate) type Map<K, V, S = RandomState> = hashbrown::HashMap<Alias<K>, Alias<V>, S>;
 
 /// Creates a new map with a [`RandomState`](std::collections::hash_map::RandomState) hasher.
 ///
@@ -183,11 +181,12 @@ impl<S> Builder<S> {
     }
 
     pub(crate) fn into_args(self) -> BuilderArgs<S> {
-        let (h1, h2) = self.hasher.generate();
+        let (h1, h2, same_hasher) = self.hasher.generate();
         BuilderArgs {
             capacity: self.capacity,
             h1,
             h2,
+            same_hasher,
         }
     }
 }
@@ -200,11 +199,14 @@ enum HasherGen<S> {
 }
 
 impl<S> HasherGen<S> {
-    fn generate(self) -> (S, S) {
+    fn generate(self) -> (S, S, bool) {
         match self {
-            Self::Generate(gen_hasher) => (gen_hasher(), gen_hasher()),
-            Self::MakeBoth(make_both) => make_both(),
-            Self::Clone(hasher, clone) => (clone(&hasher), hasher),
+            Self::Generate(gen_hasher) => (gen_hasher(), gen_hasher(), false),
+            Self::MakeBoth(make_both) => {
+                let (h1, h2) = make_both();
+                (h1, h2, true)
+            }
+            Self::Clone(hasher, clone) => (clone(&hasher), hasher, false),
         }
     }
 }
@@ -213,6 +215,7 @@ pub(crate) struct BuilderArgs<S> {
     pub capacity: usize,
     pub h1: S,
     pub h2: S,
+    pub same_hasher: bool,
 }
 
 /// ```compile_fail
