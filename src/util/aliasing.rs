@@ -1,9 +1,8 @@
 use std::{
-    borrow::Borrow,
     fmt::{self, Debug, Display, Formatter},
     hash::{Hash, Hasher},
     marker::PhantomData,
-    mem::{self, MaybeUninit},
+    mem::MaybeUninit,
     ops::Deref,
     ptr,
 };
@@ -343,29 +342,5 @@ impl<T: Hash> Hash for Alias<T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         (**self).hash(state)
-    }
-}
-
-// Workaround for orphan rules when implementing Borrow for Alias
-#[repr(transparent)]
-#[derive(PartialEq, Eq, Hash)]
-pub(crate) struct BorrowHelper<T: ?Sized> {
-    pub(crate) value: T,
-}
-
-impl<T: ?Sized> BorrowHelper<T> {
-    #[inline]
-    pub fn new_ref(value: &T) -> &Self {
-        unsafe { mem::transmute(value) }
-    }
-}
-
-impl<T, U: ?Sized> Borrow<BorrowHelper<U>> for Alias<T>
-where
-    T: Borrow<U>,
-{
-    #[inline]
-    fn borrow(&self) -> &BorrowHelper<U> {
-        unsafe { mem::transmute(<T as Borrow<U>>::borrow(&**self)) }
     }
 }

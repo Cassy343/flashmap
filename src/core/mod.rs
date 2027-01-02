@@ -1,13 +1,15 @@
+mod map;
 mod refcount;
 mod store;
 
+pub(crate) use map::Map;
 pub use refcount::*;
 pub use store::*;
 
 use hashbrown::DefaultHashBuilder;
 use slab::Slab;
 
-use crate::{BuilderArgs, Map, ReadHandle, WriteHandle, util::CachePadded};
+use crate::{BuilderArgs, ReadHandle, WriteHandle, util::CachePadded};
 use crate::{
     loom::{
         cell::{Cell, UnsafeCell},
@@ -51,7 +53,12 @@ where
     pub(crate) unsafe fn build_map(
         args: BuilderArgs<S>,
     ) -> (WriteHandle<K, V, S>, ReadHandle<K, V, S>) {
-        let BuilderArgs { capacity, h1, h2 } = args;
+        let BuilderArgs {
+            capacity,
+            h1,
+            h2,
+            same_hasher,
+        } = args;
 
         let maps = Box::new([
             CachePadded::new(UnsafeCell::new(Map::with_capacity_and_hasher(capacity, h1))),
@@ -69,7 +76,7 @@ where
             _not_sync: PhantomData,
         });
 
-        let write_handle = unsafe { WriteHandle::new(Arc::clone(&me)) };
+        let write_handle = unsafe { WriteHandle::new(Arc::clone(&me), same_hasher) };
         let read_handle = Self::new_reader(me);
 
         (write_handle, read_handle)
@@ -160,6 +167,11 @@ impl<K, V, S> Core<K, V, S> {
         self.maps.get(self.writer_map.get())
     }
 
+    #[cfg(test)]
+    pub(crate) fn residual_count(&self) -> isize {
+        self.residual.load(Ordering::Acquire)
+    }
+
     #[inline]
     pub unsafe fn publish(&self) {
         debug_assert_eq!(self.residual.load(Ordering::Relaxed), 0);
@@ -189,7 +201,9 @@ impl<K, V, S> Core<K, V, S> {
 
         drop(guard);
 
-        self.residual.fetch_add(initial_residual, Ordering::Relaxed);
+        if initial_residual != 0 {
+            self.residual.fetch_add(initial_residual, Ordering::Relaxed);
+        }
 
         fence(Ordering::Acquire);
     }

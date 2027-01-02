@@ -7,14 +7,10 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use hashbrown::hash_map::RawEntryMut;
+use hashbrown::hash_table::Entry;
 
 use crate::{
-    Map, View,
-    core::Core,
-    loom::cell::UnsafeCell,
-    loom::sync::Arc,
-    util::{Alias, BorrowHelper},
+    Map, View, core::Core, loom::cell::UnsafeCell, loom::sync::Arc, util::Alias,
     view::sealed::ReadAccess,
 };
 
@@ -44,8 +40,9 @@ where
     S: BuildHasher,
 {
     core: Arc<Core<K, V, S>>,
-    operations: UnsafeCell<Vec<Operation<K, V>>>,
+    operations: UnsafeCell<OperationLog<K, V>>,
     uid: WriterUid,
+    same_hasher: bool,
 }
 
 unsafe impl<K, V, S> Send for WriteHandle<K, V, S>
@@ -61,11 +58,12 @@ where
     K: Hash + Eq,
     S: BuildHasher,
 {
-    pub(crate) unsafe fn new(core: Arc<Core<K, V, S>>) -> Self {
+    pub(crate) unsafe fn new(core: Arc<Core<K, V, S>>, same_hasher: bool) -> Self {
         Self {
             core,
-            operations: UnsafeCell::new(Vec::new()),
+            operations: UnsafeCell::new(OperationLog::new()),
             uid: WriterUid::next(),
+            same_hasher,
         }
     }
 
@@ -127,11 +125,12 @@ where
     pub fn guard(&mut self) -> View<WriteGuard<'_, K, V, S>> {
         self.synchronize();
         let map = self.core.writer_map();
+        let same_hasher = self.same_hasher;
         map.with_mut(|map_ptr| {
             self.operations.with_mut(|ops_ptr| {
                 let operations = unsafe { &mut *ops_ptr };
-                unsafe { Self::flush_operations(operations, &mut *map_ptr) };
-                operations.shrink_to(64);
+                unsafe { Self::flush_operations(operations, &mut *map_ptr, same_hasher) };
+                operations.ops.shrink_to(64);
             });
         });
 
@@ -218,38 +217,59 @@ where
     }
 
     #[inline]
-    unsafe fn flush_operations(operations: &mut Vec<Operation<K, V>>, map: &mut Map<K, V, S>) {
+    unsafe fn flush_operations(
+        operations: &mut OperationLog<K, V>,
+        map: &mut Map<K, V, S>,
+        same_hasher: bool,
+    ) {
         // We do unchecked ops in here since this function benches pretty hot when doing a lot
         // of writing
+        let peak_growth = operations.take_growth();
+        if peak_growth > 0 {
+            map.reserve(peak_growth);
+        }
 
-        for Operation {
-            raw: mut operation,
-            leaky,
-        } in operations.drain(..)
-        {
+        for operation in operations.ops.drain(..) {
             match operation {
-                RawOperation::InsertUnique(key, value) => {
-                    unsafe { map.insert_unique_unchecked(key, value) };
+                Operation::InsertUnique { key, value, hash } => {
+                    let hash = if same_hasher {
+                        hash
+                    } else {
+                        map.hash_one(&*key)
+                    };
+                    map.insert_unique_hashed(hash, key, value);
                 }
-                RawOperation::Replace(ref key, value) => {
-                    let slot =
-                        unsafe { map.get_mut(BorrowHelper::new_ref(key)).unwrap_unchecked() };
+                Operation::Replace {
+                    key,
+                    value,
+                    hash,
+                    leaky,
+                } => {
+                    let hash = if same_hasher {
+                        hash
+                    } else {
+                        map.hash_one(&key)
+                    };
+                    let slot = unsafe { map.find_mut_hashed(hash, &key).unwrap_unchecked() };
                     if !leaky {
                         unsafe { Alias::drop(slot) };
                     }
                     *slot = value;
                 }
-                RawOperation::Remove(ref key) => {
-                    let (mut k, mut v) = unsafe {
-                        map.remove_entry(BorrowHelper::new_ref(key))
-                            .unwrap_unchecked()
+                Operation::Remove { key, hash, leaky } => {
+                    let hash = if same_hasher {
+                        hash
+                    } else {
+                        map.hash_one(&key)
                     };
+                    let (mut k, mut v) =
+                        unsafe { map.remove_entry_hashed(hash, &key).unwrap_unchecked() };
                     unsafe { Alias::drop(&mut k) };
                     if !leaky {
                         unsafe { Alias::drop(&mut v) };
                     }
                 }
-                RawOperation::Drop(ref mut value) => unsafe { Alias::drop(value) },
+                Operation::Drop(mut value) => unsafe { Alias::drop(&mut value) },
             }
         }
     }
@@ -263,9 +283,10 @@ where
     fn drop(&mut self) {
         self.synchronize();
         let map = self.core.writer_map();
+        let same_hasher = self.same_hasher;
         map.with_mut(|map_ptr| {
             self.operations.with_mut(|ops_ptr| unsafe {
-                Self::flush_operations(&mut *ops_ptr, &mut *map_ptr)
+                Self::flush_operations(&mut *ops_ptr, &mut *map_ptr, same_hasher)
             });
         });
     }
@@ -306,7 +327,7 @@ where
     #[inline]
     fn with_map_mut<'write, F, R>(&'write mut self, op: F) -> R
     where
-        F: FnOnce(&'write mut Map<K, V, S>, &'write mut Vec<Operation<K, V>>) -> R,
+        F: FnOnce(&'write mut Map<K, V, S>, &'write mut OperationLog<K, V>) -> R,
     {
         self.map.with_mut(|map_ptr| {
             self.handle
@@ -323,16 +344,22 @@ where
         let value = Alias::new(value);
 
         let evicted = self.with_map_mut(|map, operations| {
-            match map.raw_entry_mut().from_key(BorrowHelper::new_ref(&key)) {
-                RawEntryMut::Vacant(entry) => {
+            let hash = map.hash_one(&key);
+            match map.entry_hashed(hash, &key) {
+                Entry::Vacant(entry) => {
                     let key = Alias::new(key);
-                    entry.insert(unsafe { Alias::copy(&key) }, unsafe { Alias::copy(&value) });
-                    operations.push(Operation::new(RawOperation::InsertUnique(key, value)));
+                    entry.insert((unsafe { Alias::copy(&key) }, unsafe { Alias::copy(&value) }));
+                    operations.push_insert_unique(key, value, hash);
                     None
                 }
-                RawEntryMut::Occupied(mut entry) => {
-                    let old = mem::replace(entry.get_mut(), unsafe { Alias::copy(&value) });
-                    operations.push(Operation::new(RawOperation::Replace(key, value)));
+                Entry::Occupied(mut entry) => {
+                    let old = mem::replace(&mut entry.get_mut().1, unsafe { Alias::copy(&value) });
+                    operations.push(Operation::Replace {
+                        key,
+                        value,
+                        hash,
+                        leaky: false,
+                    });
                     Some(old)
                 }
             }
@@ -347,20 +374,23 @@ where
         F: FnOnce(&V) -> V,
         'guard: 'ret,
     {
-        let evicted =
-            self.with_map_mut(
-                |map, operations| match map.get_mut(BorrowHelper::new_ref(&key)) {
-                    Some(value) => {
-                        let new_value = Alias::new(op(&**value));
-                        operations.push(Operation::new(RawOperation::Replace(key, unsafe {
-                            Alias::copy(&new_value)
-                        })));
-                        let old_value = mem::replace(value, new_value);
-                        Some(old_value)
-                    }
-                    None => None,
-                },
-            );
+        let evicted = self.with_map_mut(|map, operations| {
+            let hash = map.hash_one(&key);
+            match map.find_mut_hashed(hash, &key) {
+                Some(value) => {
+                    let new_value = Alias::new(op(&**value));
+                    operations.push(Operation::Replace {
+                        key,
+                        value: unsafe { Alias::copy(&new_value) },
+                        hash,
+                        leaky: false,
+                    });
+                    let old_value = mem::replace(value, new_value);
+                    Some(old_value)
+                }
+                None => None,
+            }
+        });
 
         evicted.map(|value| unsafe { Evicted::new(self, value) })
     }
@@ -371,10 +401,11 @@ where
         'guard: 'ret,
     {
         let evicted = self.with_map_mut(|map, operations| {
-            let removed = map.remove(BorrowHelper::new_ref(&key));
+            let hash = map.hash_one(&key);
+            let removed = map.remove_entry_hashed(hash, &key).map(|(_, v)| v);
 
             if removed.is_some() {
-                operations.push(Operation::new(RawOperation::Remove(key)));
+                operations.push_remove(key, hash);
             }
 
             removed
@@ -390,9 +421,7 @@ where
             "{LEAKED_VALUE_MISMATCH}"
         );
         self.handle.operations.with_mut(|ops_ptr| {
-            unsafe { &mut *ops_ptr }.push(Operation::new(RawOperation::Drop(Leaked::into_inner(
-                leaked,
-            ))));
+            unsafe { &mut *ops_ptr }.push(Operation::Drop(Leaked::into_inner(leaked)));
         });
     }
 
@@ -409,32 +438,93 @@ where
     S: BuildHasher,
 {
     fn drop(&mut self) {
-        unsafe { self.handle.core.publish() };
+        let has_ops = self
+            .handle
+            .operations
+            .with(|ops_ptr| !unsafe { &*ops_ptr }.ops.is_empty());
+        if has_ops {
+            unsafe { self.handle.core.publish() };
+        }
     }
 }
 
-struct Operation<K, V> {
-    raw: RawOperation<K, V>,
-    leaky: bool,
+struct OperationLog<K, V> {
+    ops: Vec<Operation<K, V>>,
+    net_growth: isize,
+    peak_growth: usize,
+}
+
+impl<K, V> OperationLog<K, V> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            ops: Vec::new(),
+            net_growth: 0,
+            peak_growth: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, op: Operation<K, V>) {
+        self.ops.push(op);
+    }
+
+    #[inline]
+    fn push_insert_unique(&mut self, key: Alias<K>, value: Alias<V>, hash: u64) {
+        self.ops.push(Operation::InsertUnique { key, value, hash });
+        self.net_growth += 1;
+        if self.net_growth > self.peak_growth as isize {
+            self.peak_growth = self.net_growth as usize;
+        }
+    }
+
+    #[inline]
+    fn push_remove(&mut self, key: K, hash: u64) {
+        self.ops.push(Operation::Remove {
+            key,
+            hash,
+            leaky: false,
+        });
+        self.net_growth -= 1;
+    }
+
+    #[inline]
+    fn take_growth(&mut self) -> usize {
+        self.net_growth = 0;
+        mem::replace(&mut self.peak_growth, 0)
+    }
+}
+
+enum Operation<K, V> {
+    InsertUnique {
+        key: Alias<K>,
+        value: Alias<V>,
+        hash: u64,
+    },
+    Replace {
+        key: K,
+        value: Alias<V>,
+        hash: u64,
+        leaky: bool,
+    },
+    Remove {
+        key: K,
+        hash: u64,
+        leaky: bool,
+    },
+    Drop(Alias<V>),
 }
 
 impl<K, V> Operation<K, V> {
     #[inline]
-    fn new(raw: RawOperation<K, V>) -> Self {
-        Self { raw, leaky: false }
-    }
-
-    #[inline]
     fn make_leaky(&mut self) {
-        self.leaky = true;
+        match self {
+            Self::Replace { leaky, .. } | Self::Remove { leaky, .. } => *leaky = true,
+            Self::InsertUnique { .. } | Self::Drop(_) => {
+                debug_assert!(false, "only Replace and Remove operations can be leaked");
+            }
+        }
     }
-}
-
-enum RawOperation<K, V> {
-    InsertUnique(Alias<K>, Alias<V>),
-    Replace(K, Alias<V>),
-    Remove(K),
-    Drop(Alias<V>),
 }
 
 /// A value which was evicted from a map.
@@ -476,7 +566,7 @@ enum RawOperation<K, V> {
 /// [`leak`](crate::Evicted::leak) and [`Leaked`](crate::Leaked) for more information.
 pub struct Evicted<'a, K, V> {
     leaked: Leaked<V>,
-    operations: &'a UnsafeCell<Vec<Operation<K, V>>>,
+    operations: &'a UnsafeCell<OperationLog<K, V>>,
     operation: usize,
 }
 
@@ -488,7 +578,7 @@ impl<'a, K, V> Evicted<'a, K, V> {
         S: BuildHasher,
     {
         let operations = &guard.handle.operations;
-        let operation = operations.with(|ops_ptr| unsafe { &*ops_ptr }.len() - 1);
+        let operation = operations.with(|ops_ptr| unsafe { &*ops_ptr }.ops.len() - 1);
 
         Self {
             leaked: Leaked {
@@ -537,7 +627,7 @@ impl<'a, K, V> Evicted<'a, K, V> {
     /// ```
     pub fn leak(evicted: Self) -> Leaked<V> {
         evicted.operations.with_mut(|ptr| {
-            unsafe { (&mut (*ptr)).get_unchecked_mut(evicted.operation) }.make_leaky()
+            unsafe { (&mut *ptr).ops.get_unchecked_mut(evicted.operation) }.make_leaky()
         });
 
         evicted.leaked
@@ -614,5 +704,145 @@ impl<V> Deref for Leaked<V> {
 
     fn deref(&self) -> &Self::Target {
         &self.value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_log_tracks_peak_growth_and_resets() {
+        let mut log = OperationLog::<u64, u64>::new();
+        for i in 0..5 {
+            log.push_insert_unique(Alias::new(i), Alias::new(i), i);
+        }
+        assert_eq!(log.peak_growth, 5);
+        for i in 0..3 {
+            log.push_remove(i, i);
+        }
+        assert_eq!(log.net_growth, 2);
+        assert_eq!(log.peak_growth, 5);
+        for i in 10..14 {
+            log.push_insert_unique(Alias::new(i), Alias::new(i), i);
+        }
+        assert_eq!(log.net_growth, 6);
+        assert_eq!(log.peak_growth, 6);
+        assert_eq!(log.take_growth(), 6);
+        assert_eq!(log.net_growth, 0);
+        assert_eq!(log.peak_growth, 0);
+    }
+
+    #[test]
+    fn operation_size_stays_compact() {
+        assert!(mem::size_of::<Operation<u64, u64>>() <= 32);
+    }
+
+    #[test]
+    fn empty_and_miss_only_write_guard_skips_publish() {
+        let (mut write, _read) = crate::new::<u64, u64>();
+        let before = write.core.writer_map() as *const _;
+
+        // Completely empty write guard
+        {
+            let guard = write.guard();
+            assert!(guard.is_empty());
+        }
+        assert_eq!(write.core.writer_map() as *const _, before);
+
+        // Miss-only write guard (remove and replace on absent keys)
+        {
+            let mut guard = write.guard();
+            assert!(guard.remove(42).is_none());
+            assert!(guard.replace(42, |v| *v + 1).is_none());
+        }
+        assert_eq!(write.core.writer_map() as *const _, before);
+
+        // Mutating write guard must publish and swap maps
+        {
+            let mut guard = write.guard();
+            assert!(guard.insert(42, 7).is_none());
+        }
+        assert_ne!(write.core.writer_map() as *const _, before);
+    }
+
+    #[test]
+    fn flush_reserves_peak_growth_before_replay() {
+        use std::{hash::Hasher, sync::Arc as StdArc};
+
+        struct CountingKey {
+            id: u64,
+            hashes: StdArc<AtomicUsize>,
+        }
+
+        impl PartialEq for CountingKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+
+        impl Eq for CountingKey {}
+
+        impl Hash for CountingKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.hashes.fetch_add(1, Ordering::Relaxed);
+                self.id.hash(state);
+            }
+        }
+
+        unsafe impl crate::TrustedHashEq for CountingKey {}
+
+        let hashes = StdArc::new(AtomicUsize::new(0));
+        let (mut write, _read) = crate::new::<CountingKey, u64>();
+        {
+            let mut guard = write.guard();
+            for i in 0..128u64 {
+                guard.insert(
+                    CountingKey {
+                        id: i,
+                        hashes: StdArc::clone(&hashes),
+                    },
+                    i * 2,
+                );
+            }
+            guard.publish();
+        }
+
+        // Reset counter before flushing onto the empty second map:
+        // one-shot reserve(peak_growth) + default-hasher hash reuse must perform 0 hashes.
+        hashes.store(0, Ordering::Relaxed);
+        let guard = write.guard();
+        assert_eq!(guard.len(), 128);
+        assert_eq!(
+            hashes.load(Ordering::Relaxed),
+            0,
+            "expected zero re-hashes during flush onto reserved empty map"
+        );
+        drop(guard);
+        let cap = write
+            .core
+            .writer_map()
+            .with(|ptr| unsafe { &*ptr }.capacity());
+        assert!(cap >= 128);
+    }
+
+    #[test]
+    fn residual_reader_across_publish_tracks_and_clears_residual() {
+        let (mut write, read) = crate::new::<u64, u64>();
+        write.guard().insert(1, 10);
+
+        let snapshot = read.guard();
+        assert_eq!(*snapshot.get(&1).unwrap(), 10);
+
+        write.guard().insert(1, 20);
+        assert_eq!(write.core.residual_count(), 1);
+        assert_eq!(*snapshot.get(&1).unwrap(), 10);
+        drop(snapshot);
+
+        assert_eq!(write.core.residual_count(), 0);
+        write.guard().insert(2, 30);
+        let latest = read.guard();
+        assert_eq!(*latest.get(&1).unwrap(), 20);
+        assert_eq!(*latest.get(&2).unwrap(), 30);
     }
 }
